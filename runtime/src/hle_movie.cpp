@@ -39,6 +39,7 @@
 
 #include "mp4_demux.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 namespace nx {
 
@@ -161,6 +162,7 @@ constexpr uint32_t kEndOfStream = 4;
 constexpr uint32_t kTryAgain = 0x1001;  // any non-zero status: CriVpdSwitch waits for the next event
 
 struct Decoder {
+    std::mutex mtx;
     uint32_t type = 0, format = 0, mode = 0;
     uint64_t events[4] = {};
     int32_t width = 0, height = 0, max_input = 0;
@@ -266,6 +268,14 @@ void to_nv12(const Decoder& d, const uint8_t* src, size_t size, std::vector<uint
     if (d.has_planes) {  // the layout the codec described: any planar or semi-planar YUV 4:2:0, U/V in either order
         out.resize(size_t(w) * h * 3 / 2);
         const uint64_t yo = d.plane_off[0] + uint64_t(d.crop_top) * d.plane_row[0] + uint64_t(d.crop_left) * d.plane_col[0];
+        const uint64_t uo = d.plane_off[1] + uint64_t(d.crop_top / 2) * d.plane_row[1] + uint64_t(d.crop_left / 2) * d.plane_col[1];
+        const uint64_t vo = d.plane_off[2] + uint64_t(d.crop_top / 2) * d.plane_row[2] + uint64_t(d.crop_left / 2) * d.plane_col[2];
+        const bool tight_nv12_uv = (d.plane_col[1] == 2 && d.plane_col[2] == 2 && d.plane_row[1] == d.plane_row[2] && vo == uo + 1);
+        if (tight_nv12_uv && d.plane_col[0] == 1 && d.plane_row[0] == uint32_t(w) && d.plane_row[1] == uint32_t(w) &&
+            uo == yo + uint64_t(w) * h && yo + uint64_t(w) * h * 3 / 2 <= size) {
+            std::memcpy(out.data(), src + yo, size_t(w) * h * 3 / 2);
+            return;
+        }
         for (int32_t r = 0; r < h; r++) {
             const uint64_t at = yo + uint64_t(r) * d.plane_row[0];
             if (at + uint64_t(w - 1) * d.plane_col[0] >= size) return;
@@ -273,14 +283,15 @@ void to_nv12(const Decoder& d, const uint8_t* src, size_t size, std::vector<uint
             else for (int32_t x = 0; x < w; x++) out[size_t(r) * w + x] = src[at + uint64_t(x) * d.plane_col[0]];
         }
         uint8_t* uv = out.data() + size_t(w) * h;
-        const uint64_t uo = d.plane_off[1] + uint64_t(d.crop_top / 2) * d.plane_row[1] + uint64_t(d.crop_left / 2) * d.plane_col[1];
-        const uint64_t vo = d.plane_off[2] + uint64_t(d.crop_top / 2) * d.plane_row[2] + uint64_t(d.crop_left / 2) * d.plane_col[2];
         for (int32_t r = 0; r < h / 2; r++) {
             const uint64_t ua = uo + uint64_t(r) * d.plane_row[1], va = vo + uint64_t(r) * d.plane_row[2];
             if (ua + uint64_t(w / 2 - 1) * d.plane_col[1] >= size || va + uint64_t(w / 2 - 1) * d.plane_col[2] >= size) return;
             uint8_t* row = uv + size_t(r) * w;
-            for (int32_t x = 0; x < w / 2; x++)
-                row[2 * x] = src[ua + uint64_t(x) * d.plane_col[1]], row[2 * x + 1] = src[va + uint64_t(x) * d.plane_col[2]];
+            if (tight_nv12_uv && ua + uint64_t(w) <= size)
+                std::memcpy(row, src + ua, size_t(w));
+            else
+                for (int32_t x = 0; x < w / 2; x++)
+                    row[2 * x] = src[ua + uint64_t(x) * d.plane_col[1]], row[2 * x + 1] = src[va + uint64_t(x) * d.plane_col[2]];
         }
         return;
     }
@@ -474,12 +485,13 @@ void ev_trace(const char* what, int index, int extra = -1) {
 }
 
 std::mutex g_lock;
-std::unordered_map<uint64_t, std::unique_ptr<Decoder>> g_decoders;
+std::unordered_map<uint64_t, std::shared_ptr<Decoder>> g_decoders;
 uint64_t g_next_id = 1;
 
-Decoder* decoder(uint64_t self) {
+std::shared_ptr<Decoder> find_decoder(uint64_t self) {
+    std::lock_guard lk(g_lock);
     auto it = g_decoders.find(ld<uint64_t>(self + 8));
-    return it == g_decoders.end() ? nullptr : it->second.get();
+    return it == g_decoders.end() ? nullptr : it->second;
 }
 
 // The SDK's own nn::os::SignalEvent, outside our lock (the woken threads call back in).
@@ -496,13 +508,22 @@ void signal_all(CPU& c, const std::vector<uint64_t>& events) {
 
 // D2 (+0x00) and D0 (+0x08): the deleting one frees the object with the game's operator delete.
 void DecoderDtor(CPU& c) {
-    std::lock_guard lk(g_lock);
-    auto it = g_decoders.find(ld<uint64_t>(c.x[0] + 8));
-    if (it == g_decoders.end()) return;
+    std::shared_ptr<Decoder> d;
+    {
+        std::lock_guard lk(g_lock);
+        auto it = g_decoders.find(ld<uint64_t>(c.x[0] + 8));
+        if (it == g_decoders.end()) return;
+        d = std::move(it->second);
+        g_decoders.erase(it);
+    }
+    std::lock_guard dlk(d->mtx);
 #if defined(__ANDROID__)
-    if (it->second->codec) AMediaCodec_delete(it->second->codec);
+    if (d->codec) {
+        AMediaCodec_delete(d->codec);
+        d->codec = nullptr;
+    }
 #endif
-    g_decoders.erase(it);
+    d->started = false;
 }
 void DecoderDeletingDtor(CPU& c) {
     const uint64_t self = c.x[0];
@@ -516,9 +537,9 @@ void DecoderDeletingDtor(CPU& c) {
 
 // Status Configure(MediaData*)
 void DecoderConfigure(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Decoder* d = decoder(c.x[0]);
+    auto d = find_decoder(c.x[0]);
     if (!d) return void(c.x[0] = kTryAgain);
+    std::lock_guard lk(d->mtx);
     md_get(c.x[1], "width", d->width);
     md_get(c.x[1], "height", d->height);
     md_get(c.x[1], "max-input-size", d->max_input);
@@ -545,9 +566,10 @@ void DecoderConfigure(CPU& c) {
 
 // Status RegisterClientEvents(DecoderEvents*)
 void DecoderRegisterClientEvents(CPU& c) {
-    std::lock_guard lk(g_lock);
-    if (Decoder* d = decoder(c.x[0]))
+    if (auto d = find_decoder(c.x[0])) {
+        std::lock_guard lk(d->mtx);
         for (int k = 0; k < 4; k++) d->events[k] = c.x[1] ? ld<uint64_t>(c.x[1] + 8ull * k) : 0;
+    }
     c.x[0] = 0;
 }
 
@@ -571,9 +593,11 @@ void put_format(const Decoder& d, uint64_t md) {
 
 // Status GetOutputFormat(MediaData*)
 void DecoderGetOutputFormat(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Decoder* d = decoder(c.x[0]);
-    if (d) put_format(*d, c.x[1]);
+    auto d = find_decoder(c.x[0]);
+    if (d) {
+        std::lock_guard lk(d->mtx);
+        put_format(*d, c.x[1]);
+    }
     c.x[0] = d ? 0 : kTryAgain;
 }
 
@@ -585,50 +609,58 @@ void DecoderGetOutputFormat(CPU& c) {
 void movie_pump_thread(CPU& c) {
     log("movie: pump thread running");
     for (;;) {
+        if (plat::frame_paused()) {
+            plat::sleep_ns(10'000'000);
+            continue;
+        }
         plat::sleep_ns(2'000'000);
-        std::vector<uint64_t> events;
-        bool dump = false;
+        std::vector<std::shared_ptr<Decoder>> list;
         {
             std::lock_guard lk(g_lock);
-            const uint64_t now = plat::monotonic_ns();
-            for (auto& [id, d] : g_decoders) {
-                if (d->started && d->codec && pump(*d, 0)) events.push_back(d->events[kOutputAvailable]);
-                if (d->started && d->input_wanted && d->backlog() < Decoder::kMaxBacklog)
-                    d->input_wanted = false, events.push_back(d->events[kInputAvailable]);
-                if (!d->started) continue;
-                // NX_MOVIE_DUMP=<n>: the first n times a playing film gets no input for a second, where every guest
-                // thread is (what the game's reader waits for).
-                static int dumps_left = std::getenv("NX_MOVIE_DUMP") ? std::atoi(std::getenv("NX_MOVIE_DUMP")) : 0;
-                if (dumps_left > 0 && d->last_sent_ns && !d->eos_sent && !d->starve_logged &&
-                    now - d->last_sent_ns > 1'000'000'000ull) {
-                    int busy = 0;
-                    std::string held;
-                    for (const auto& o : d->outputs)
-                        if (o.busy) busy++, held += " " + std::to_string(o.pts / 1000);
-                    log("movie: no input for %.0f ms (%llu frames in, last pts %lld ms, last taken %lld ms; ready %zu, "
-                        "slots busy %d, their pts in ms:%s): threads follow", double(now - d->last_sent_ns) / 1e6,
-                        (unsigned long long)d->frames_in, (long long)(d->last_sent_pts / 1000),
-                        (long long)(d->last_got_pts / 1000), d->ready.size(), busy, held.c_str());
-                    d->starve_logged = true, dumps_left--, dump = true;
-                }
-                if (!d->win_from_ns) d->win_from_ns = now;
-                if (now - d->win_from_ns < 2'000'000'000ull) continue;
-                // What the video did over the window: pictures the game sent, the codec decoded, the game took
-                // (got = copied into its memory, about one per shown frame) and the longest wait between two.
-                const auto& w = d->win;
-                const double s = double(now - d->win_from_ns) / 1e9;
+            list.reserve(g_decoders.size());
+            for (auto& [id, d] : g_decoders) list.push_back(d);
+        }
+        std::vector<uint64_t> events;
+        bool dump = false;
+        const uint64_t now = plat::monotonic_ns();
+        for (auto& d : list) {
+            std::lock_guard lk(d->mtx);
+            if (d->started && d->codec && pump(*d, 0)) events.push_back(d->events[kOutputAvailable]);
+            if (d->started && d->input_wanted && d->backlog() < Decoder::kMaxBacklog)
+                d->input_wanted = false, events.push_back(d->events[kInputAvailable]);
+            if (!d->started) continue;
+            // NX_MOVIE_DUMP=<n>: the first n times a playing film gets no input for a second, where every guest
+            // thread is (what the game's reader waits for).
+            static int dumps_left = std::getenv("NX_MOVIE_DUMP") ? std::atoi(std::getenv("NX_MOVIE_DUMP")) : 0;
+            if (dumps_left > 0 && d->last_sent_ns && !d->eos_sent && !d->starve_logged &&
+                now - d->last_sent_ns > 1'000'000'000ull) {
                 int busy = 0;
-                for (const auto& o : d->outputs) busy += o.busy;
-                log("movie: per s: sent %.1f, decoded %.1f, acquired %.1f (+%.1f empty), got %.1f, released %.1f; "
-                    "longest gap between gots %.0f ms; convert %.2f ms, copy %.2f ms, send wait %.2f ms per picture; "
-                    "queued for the codec %zu, ready %zu, slots busy %d",
-                    w.sent / s, w.decoded / s, w.acquired / s, w.empty_acquires / s, w.got / s, w.released / s,
-                    double(w.max_got_gap_ns) / 1e6, w.decoded ? double(w.convert_ns) / 1e6 / double(w.decoded) : 0.0,
-                    w.got ? double(w.copy_ns) / 1e6 / double(w.got) : 0.0,
-                    w.sent ? double(w.send_wait_ns) / 1e6 / double(w.sent) : 0.0, d->to_codec.size(), d->ready.size(), busy);
-                d->win = {};
-                d->win_from_ns = now;
+                std::string held;
+                for (const auto& o : d->outputs)
+                    if (o.busy) busy++, held += " " + std::to_string(o.pts / 1000);
+                log("movie: no input for %.0f ms (%llu frames in, last pts %lld ms, last taken %lld ms; ready %zu, "
+                    "slots busy %d, their pts in ms:%s): threads follow", double(now - d->last_sent_ns) / 1e6,
+                    (unsigned long long)d->frames_in, (long long)(d->last_sent_pts / 1000),
+                    (long long)(d->last_got_pts / 1000), d->ready.size(), busy, held.c_str());
+                d->starve_logged = true, dumps_left--, dump = true;
             }
+            if (!d->win_from_ns) d->win_from_ns = now;
+            if (now - d->win_from_ns < 2'000'000'000ull) continue;
+            // What the video did over the window: pictures the game sent, the codec decoded, the game took
+            // (got = copied into its memory, about one per shown frame) and the longest wait between two.
+            const auto& w = d->win;
+            const double s = double(now - d->win_from_ns) / 1e9;
+            int busy = 0;
+            for (const auto& o : d->outputs) busy += o.busy;
+            log("movie: per s: sent %.1f, decoded %.1f, acquired %.1f (+%.1f empty), got %.1f, released %.1f; "
+                "longest gap between gots %.0f ms; convert %.2f ms, copy %.2f ms, send wait %.2f ms per picture; "
+                "queued for the codec %zu, ready %zu, slots busy %d",
+                w.sent / s, w.decoded / s, w.acquired / s, w.empty_acquires / s, w.got / s, w.released / s,
+                double(w.max_got_gap_ns) / 1e6, w.decoded ? double(w.convert_ns) / 1e6 / double(w.decoded) : 0.0,
+                w.got ? double(w.copy_ns) / 1e6 / double(w.got) : 0.0,
+                w.sent ? double(w.send_wait_ns) / 1e6 / double(w.sent) : 0.0, d->to_codec.size(), d->ready.size(), busy);
+            d->win = {};
+            d->win_from_ns = now;
         }
         if (dump) log_guest_threads();
         signal_all(c, events);
@@ -659,25 +691,23 @@ void start_pump_thread(CPU& c) {
 // Status Start(), Stop(), Reset(), Flush()
 void DecoderStart(CPU& c) {
     uint64_t input_event = 0;
-    {
-        std::lock_guard lk(g_lock);
-        if (Decoder* d = decoder(c.x[0])) {
-            d->reset_queues();
-            d->started = true;
-            input_event = d->events[kInputAvailable];
+    if (auto d = find_decoder(c.x[0])) {
+        std::lock_guard lk(d->mtx);
+        d->reset_queues();
+        d->started = true;
+        input_event = d->events[kInputAvailable];
 #if defined(__ANDROID__)
+        if (d->codec && AMediaCodec_start(d->codec) != AMEDIA_OK) {
+            AMediaCodec_delete(d->codec);
+            d->sw_fallback = true;
+            d->codec = make_codec(*d, true);
             if (d->codec && AMediaCodec_start(d->codec) != AMEDIA_OK) {
+                log("movie: the decoder did not start: black frames");
                 AMediaCodec_delete(d->codec);
-                d->sw_fallback = true;
-                d->codec = make_codec(*d, true);
-                if (d->codec && AMediaCodec_start(d->codec) != AMEDIA_OK) {
-                    log("movie: the decoder did not start: black frames");
-                    AMediaCodec_delete(d->codec);
-                    d->codec = nullptr;
-                }
+                d->codec = nullptr;
             }
-#endif
         }
+#endif
     }
 #if defined(__ANDROID__)
     start_pump_thread(c);
@@ -686,8 +716,8 @@ void DecoderStart(CPU& c) {
     c.x[0] = 0;
 }
 void DecoderStop(CPU& c) {
-    std::lock_guard lk(g_lock);
-    if (Decoder* d = decoder(c.x[0])) {
+    if (auto d = find_decoder(c.x[0])) {
+        std::lock_guard lk(d->mtx);
         log("movie: decoder stopped at present %llu, %.1f s, after %llu frames in, %llu out (%llu decoded)",
             (unsigned long long)g_frame.load(), double(plat::monotonic_ns()) / 1e9, (unsigned long long)d->frames_in,
             (unsigned long long)d->frames_out, (unsigned long long)d->decoded);
@@ -701,16 +731,14 @@ void DecoderStop(CPU& c) {
 }
 void DecoderFlush(CPU& c) {
     uint64_t input_event = 0;
-    {
-        std::lock_guard lk(g_lock);
-        if (Decoder* d = decoder(c.x[0])) {
+    if (auto d = find_decoder(c.x[0])) {
+        std::lock_guard lk(d->mtx);
 #if defined(__ANDROID__)
-            if (d->codec && d->started) AMediaCodec_flush(d->codec);
+        if (d->codec && d->started) AMediaCodec_flush(d->codec);
 #endif
-            d->reset_queues();
-            d->format_sent = false;
-            input_event = d->started ? d->events[kInputAvailable] : 0;
-        }
+        d->reset_queues();
+        d->format_sent = false;
+        input_event = d->started ? d->events[kInputAvailable] : 0;
     }
     signal(c, input_event);
     c.x[0] = 0;
@@ -718,9 +746,10 @@ void DecoderFlush(CPU& c) {
 
 // Status AcquireInputBufferIndex(int* index, int* more)
 void DecoderAcquireInputBufferIndex(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Decoder* d = decoder(c.x[0]);
-    if (!d || !d->started || d->free_inputs.empty()) return void(c.x[0] = kTryAgain);
+    auto d = find_decoder(c.x[0]);
+    if (!d) return void(c.x[0] = kTryAgain);
+    std::lock_guard lk(d->mtx);
+    if (!d->started || d->free_inputs.empty()) return void(c.x[0] = kTryAgain);
     if (d->mime.size() && d->backlog() >= Decoder::kMaxBacklog) {  // P4AU's MP4 streams (P5R's CRI: as before)
         d->input_wanted = true;
         return void(c.x[0] = kTryAgain);
@@ -734,10 +763,10 @@ void DecoderAcquireInputBufferIndex(CPU& c) {
 
 // Status GetInputBuffer(int index, Buffer*)
 void DecoderGetInputBuffer(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Decoder* d = decoder(c.x[0]);
+    auto d = find_decoder(c.x[0]);
     int index = int(c.x[1]);
     if (!d || index < 0 || index >= kInputs || !c.x[2]) return void(c.x[0] = kTryAgain);
+    std::lock_guard lk(d->mtx);
     auto& mem = d->inputs[index];
     if (mem.size() < size_t(d->max_input)) mem.assign(size_t(d->max_input), 0);
     st<uint64_t>(c.x[2] + kBufBase, reinterpret_cast<uint64_t>(mem.data()));
@@ -749,12 +778,12 @@ void DecoderGetInputBuffer(CPU& c) {
 
 // Status SendInputBufferForDecode(int index, int offset, int size, int64_t pts, uint32_t flags)
 void DecoderSendInputBufferForDecode(CPU& c) {
+    auto d = find_decoder(c.x[0]);
+    int index = int(c.x[1]);
+    if (!d || index < 0 || index >= kInputs) return void(c.x[0] = kTryAgain);
     std::vector<uint64_t> events;
     {
-        std::lock_guard lk(g_lock);
-        Decoder* d = decoder(c.x[0]);
-        int index = int(c.x[1]);
-        if (!d || index < 0 || index >= kInputs) return void(c.x[0] = kTryAgain);
+        std::lock_guard lk(d->mtx);
         const int64_t pts = int64_t(c.x[4]);
         const uint32_t flags = uint32_t(c.x[5]);
         if (d->frames_in++ == 0)
@@ -762,15 +791,16 @@ void DecoderSendInputBufferForDecode(CPU& c) {
         bool output = true;
 #if defined(__ANDROID__)
         if (d->codec) {
-            // The bytes are the game's (its input buffer goes back at once): copied for the codec. A picture usually
-            // comes out a frame or two later; at the end of the stream everything still inside is waited for.
+            // The bytes are the game's (its input buffer goes back at once): copied for the codec. Non-blocking drain
+            // here so the feeder never stalls holding a lock while the 2 ms pump thread picks up decoded pictures; at
+            // end of stream everything still inside is waited for.
             const uint8_t* src = d->inputs[index].data() + std::max<int64_t>(0, int64_t(c.x[2]));
             size_t n = std::min<size_t>(size_t(std::max<int64_t>(0, int64_t(c.x[3]))),
                                         d->inputs[index].size() - std::min<size_t>(d->inputs[index].size(), size_t(c.x[2])));
             d->to_codec.push_back({std::vector<uint8_t>(src, src + n), pts, flags & kEndOfStream});
             d->eos_sent |= (flags & kEndOfStream) != 0;
             const uint64_t t0 = plat::monotonic_ns();
-            output = pump(*d, 4000);
+            output = pump(*d, 0);
             for (int k = 0; (flags & kEndOfStream) && !d->codec_eos && k < 100 && d->free_slot() >= 0; k++)
                 output |= pump(*d, 20000);
             d->win.send_wait_ns += plat::monotonic_ns() - t0;
@@ -790,13 +820,16 @@ void DecoderSendInputBufferForDecode(CPU& c) {
 
 // Status AcquireOutputBufferIndex(int* index, int64_t* pts, uint32_t* flags, int* more)
 void DecoderAcquireOutputBufferIndex(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Decoder* d = decoder(c.x[0]);
+    auto d = find_decoder(c.x[0]);
+    if (!d) return void(c.x[0] = kTryAgain);
+    std::lock_guard lk(d->mtx);
 #if defined(__ANDROID__)
-    if (d && d->ready.empty()) pump(*d, 0);
+    if (d->ready.empty()) pump(*d, 0);
 #endif
-    if (d && d->ready.empty()) d->win.empty_acquires++;
-    if (!d || d->ready.empty()) return void(c.x[0] = kTryAgain);
+    if (d->ready.empty()) {
+        d->win.empty_acquires++;
+        return void(c.x[0] = kTryAgain);
+    }
     int index = d->ready.front();
     d->ready.pop_front();
     ev_trace("acquired", index, int(d->ready.size()));
@@ -822,10 +855,11 @@ void fill_black(const Decoder& d, uint64_t buffer) {
 
 // Status GetOutputBuffer(int index, Buffer*) and GetOutputBuffer(int index, Buffer*, MediaData*)
 void DecoderGetOutputBuffer(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Decoder* d = decoder(c.x[0]);
+    auto d = find_decoder(c.x[0]);
     int index = int(c.x[1]);
-    if (!d || index < 0 || index >= output_slots() || !d->outputs[index].busy || !c.x[2]) return void(c.x[0] = kTryAgain);
+    if (!d || index < 0 || index >= output_slots() || !c.x[2]) return void(c.x[0] = kTryAgain);
+    std::lock_guard lk(d->mtx);
+    if (!d->outputs[index].busy) return void(c.x[0] = kTryAgain);
     static bool said = false;
     if (!said) said = true, log("movie: output format %u (4: NV12), frame %dx%d", d->format, d->width, d->height);
     const std::vector<uint8_t>& frame = d->frames[index];
@@ -867,15 +901,19 @@ void DecoderGetOutputBuffer(CPU& c) {
 void DecoderGetOutputBufferWithFormat(CPU& c) {
     const uint64_t self = c.x[0], md = c.x[3];
     DecoderGetOutputBuffer(c);
-    std::lock_guard lk(g_lock);
-    if (Decoder* d = decoder(self); d && c.x[0] == 0) put_format(*d, md);
+    if (c.x[0] == 0) {
+        if (auto d = find_decoder(self)) {
+            std::lock_guard lk(d->mtx);
+            put_format(*d, md);
+        }
+    }
 }
 
 // Status GetOutputBufferSize(int* size, int* ?)
 void DecoderGetOutputBufferSize(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Decoder* d = decoder(c.x[0]);
+    auto d = find_decoder(c.x[0]);
     if (!d) return void(c.x[0] = kTryAgain);
+    std::lock_guard lk(d->mtx);
     if (c.x[1]) st<int32_t>(c.x[1], int32_t(d->output_bytes()));
     if (c.x[2]) st<int32_t>(c.x[2], output_slots());
     c.x[0] = 0;
@@ -884,11 +922,10 @@ void DecoderGetOutputBufferSize(CPU& c) {
 // Status ReleaseOutputBufferIndex(int index)
 void DecoderReleaseOutputBufferIndex(CPU& c) {
     uint64_t output_event = 0, input_event = 0;
-    {
-        std::lock_guard lk(g_lock);
-        Decoder* d = decoder(c.x[0]);
+    if (auto d = find_decoder(c.x[0])) {
+        std::lock_guard lk(d->mtx);
         int index = int(c.x[1]);
-        if (d && index >= 0 && index < output_slots()) {
+        if (index >= 0 && index < output_slots()) {
             d->outputs[index].busy = false;
             d->win.released++;
             ev_trace("released", index);
@@ -919,9 +956,11 @@ void DecoderReleaseOutputBufferIndex(CPU& c) {
 
 // Status GetOutputBufferFormat(int index, MediaData*)
 void DecoderGetOutputBufferFormat(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Decoder* d = decoder(c.x[0]);
-    if (d) put_format(*d, c.x[2]);
+    auto d = find_decoder(c.x[0]);
+    if (d) {
+        std::lock_guard lk(d->mtx);
+        put_format(*d, c.x[2]);
+    }
     c.x[0] = d ? 0 : kTryAgain;
 }
 
@@ -945,7 +984,7 @@ void DecoderCtor(CPU& c) {
         for (size_t k = 0; k < kVtable.size(); k++) vtable[k] = hle_address(kVtable[k]);
     });
     const uint64_t self = c.x[0];
-    auto d = std::make_unique<Decoder>();
+    auto d = std::make_shared<Decoder>();
     d->type = uint32_t(c.x[1]), d->format = uint32_t(c.x[2]), d->mode = uint32_t(c.x[3]);
     log("movie: Decoder(type %u, output format %u, mode %u, priority %d) at present %llu, %.1f s", d->type, d->format,
         d->mode, int(c.x[4]), (unsigned long long)g_frame.load(), double(plat::monotonic_ns()) / 1e9);
@@ -986,6 +1025,7 @@ void GetThreadPriority(CPU& c) { c.x[0] = uint32_t(g_priority); }
 constexpr uint32_t kStatusEndOfStream = 0x2000, kStatusError = 0x1000, kStatusBadArg = 0x1002;
 
 struct Extractor {
+    std::mutex mtx;
     std::unique_ptr<mp4::File> file;
     std::vector<bool> selected;
     std::vector<size_t> cursor;
@@ -1005,11 +1045,12 @@ struct Extractor {
     }
 };
 
-std::unordered_map<uint64_t, std::unique_ptr<Extractor>> g_extractors;
+std::unordered_map<uint64_t, std::shared_ptr<Extractor>> g_extractors;
 
-Extractor* extractor(uint64_t self) {
+std::shared_ptr<Extractor> find_extractor(uint64_t self) {
+    std::lock_guard lk(g_lock);
     auto it = g_extractors.find(ld<uint64_t>(self + 8));
-    return it == g_extractors.end() ? nullptr : it->second.get();
+    return it == g_extractors.end() ? nullptr : it->second;
 }
 
 const std::array<const char*, 16> kExtractorVtable = {
@@ -1029,14 +1070,25 @@ void ExtractorCtor(CPU& c) {
     });
     std::lock_guard lk(g_lock);
     const uint64_t id = g_next_id++;
-    g_extractors[id] = std::make_unique<Extractor>();
+    g_extractors[id] = std::make_shared<Extractor>();
     st<uint64_t>(c.x[0], reinterpret_cast<uint64_t>(vtable));
     st<uint64_t>(c.x[0] + 8, id);
     log("movie: Extractor(container %u) at present %llu", uint32_t(c.x[1]), (unsigned long long)g_frame.load());
 }
 void ExtractorDtor(CPU& c) {
-    std::lock_guard lk(g_lock);
-    g_extractors.erase(ld<uint64_t>(c.x[0] + 8));
+    std::shared_ptr<Extractor> e;
+    {
+        std::lock_guard lk(g_lock);
+        auto it = g_extractors.find(ld<uint64_t>(c.x[0] + 8));
+        if (it != g_extractors.end()) {
+            e = std::move(it->second);
+            g_extractors.erase(it);
+        }
+    }
+    if (e) {
+        std::lock_guard elk(e->mtx);
+        e->file.reset();
+    }
 }
 void ExtractorDeletingDtor(CPU& c) {
     const uint64_t self = c.x[0];
@@ -1050,9 +1102,9 @@ void ExtractorDeletingDtor(CPU& c) {
 
 // Status SetDataSource(const char* path): a guest path ("rom:/data/movie/x.mp4").
 void ExtractorSetDataSource(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
+    auto e = find_extractor(c.x[0]);
     if (!e || !c.x[1]) return void(c.x[0] = kStatusBadArg);
+    std::lock_guard lk(e->mtx);
     e->path = reinterpret_cast<const char*>(c.x[1]);
     std::string host = guest_to_host_path(e->path), error;
     auto f = std::make_unique<mp4::File>();
@@ -1081,19 +1133,21 @@ void ExtractorSetDataSourceOther(CPU& c) {
 
 // Status GetTrackCount(int* count)
 void ExtractorGetTrackCount(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
-    if (!e || !e->file) return void(c.x[0] = kStatusError);
+    auto e = find_extractor(c.x[0]);
+    if (!e) return void(c.x[0] = kStatusError);
+    std::lock_guard lk(e->mtx);
+    if (!e->file) return void(c.x[0] = kStatusError);
     if (c.x[1]) st<int32_t>(c.x[1], int32_t(e->file->tracks.size()));
     c.x[0] = 0;
 }
 
 // Status GetTrackConfiguration(int index, MediaData*): what Decoder::Configure takes.
 void ExtractorGetTrackConfiguration(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
+    auto e = find_extractor(c.x[0]);
     const int k = int(c.x[1]);
-    if (!e || !e->file || k < 0 || k >= int(e->file->tracks.size())) return void(c.x[0] = kStatusBadArg);
+    if (!e) return void(c.x[0] = kStatusBadArg);
+    std::lock_guard lk(e->mtx);
+    if (!e->file || k < 0 || k >= int(e->file->tracks.size())) return void(c.x[0] = kStatusBadArg);
     const mp4::Track& t = e->file->tracks[k];
     const uint64_t md = c.x[2];
     md_set_str(md, "mime", t.mime.empty() ? std::string("application/octet-stream") : t.mime);
@@ -1113,10 +1167,11 @@ void ExtractorGetTrackConfiguration(CPU& c) {
 }
 
 void ExtractorSelect(CPU& c, bool on) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
+    auto e = find_extractor(c.x[0]);
     const int k = int(c.x[1]);
-    if (!e || !e->file || k < 0 || k >= int(e->file->tracks.size())) return void(c.x[0] = kStatusBadArg);
+    if (!e) return void(c.x[0] = kStatusBadArg);
+    std::lock_guard lk(e->mtx);
+    if (!e->file || k < 0 || k >= int(e->file->tracks.size())) return void(c.x[0] = kStatusBadArg);
     e->selected[k] = on;
     c.x[0] = 0;
 }
@@ -1125,9 +1180,10 @@ void ExtractorUnselectTrack(CPU& c) { ExtractorSelect(c, false); }
 
 // Status SeekTo(int64_t time_us): each selected track to its last sync sample at or before the time.
 void ExtractorSeekTo(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
-    if (!e || !e->file) return void(c.x[0] = kStatusError);
+    auto e = find_extractor(c.x[0]);
+    if (!e) return void(c.x[0] = kStatusError);
+    std::lock_guard lk(e->mtx);
+    if (!e->file) return void(c.x[0] = kStatusError);
     const int64_t us = int64_t(c.x[1]);
     for (size_t k = 0; k < e->file->tracks.size(); k++) {
         const auto& s = e->file->tracks[k].samples;
@@ -1142,9 +1198,10 @@ void ExtractorSeekTo(CPU& c) {
 
 // Status GetTrackIndexForAvailableData(size_t* index): the track of the next sample.
 void ExtractorGetTrackIndexForAvailableData(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
-    if (!e || !e->file) return void(c.x[0] = kStatusError);
+    auto e = find_extractor(c.x[0]);
+    if (!e) return void(c.x[0] = kStatusError);
+    std::lock_guard lk(e->mtx);
+    if (!e->file) return void(c.x[0] = kStatusError);
     const int k = e->current();
     if (k < 0) return void(c.x[0] = kStatusEndOfStream);
     if (c.x[1]) st<uint64_t>(c.x[1], uint64_t(k));
@@ -1153,9 +1210,10 @@ void ExtractorGetTrackIndexForAvailableData(CPU& c) {
 
 // Status Read(Buffer*): the next sample at the buffer's start (H.264 with start codes).
 void ExtractorRead(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
-    if (!e || !e->file || !c.x[1]) return void(c.x[0] = kStatusError);
+    auto e = find_extractor(c.x[0]);
+    if (!e || !c.x[1]) return void(c.x[0] = kStatusError);
+    std::lock_guard lk(e->mtx);
+    if (!e->file) return void(c.x[0] = kStatusError);
     const int k = e->current();
     if (k < 0) return void(c.x[0] = kStatusEndOfStream);
     const mp4::Track& t = e->file->tracks[k];
@@ -1175,9 +1233,10 @@ void ExtractorRead(CPU& c) {
 
 // Status Advance()
 void ExtractorAdvance(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
-    if (!e || !e->file) return void(c.x[0] = kStatusError);
+    auto e = find_extractor(c.x[0]);
+    if (!e) return void(c.x[0] = kStatusError);
+    std::lock_guard lk(e->mtx);
+    if (!e->file) return void(c.x[0] = kStatusError);
     const int k = e->current();
     if (k < 0) return void(c.x[0] = kStatusEndOfStream);
     e->cursor[k]++;
@@ -1186,9 +1245,10 @@ void ExtractorAdvance(CPU& c) {
 
 // Status GetSampleTime(int64_t* time_us)
 void ExtractorGetSampleTime(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
-    if (!e || !e->file) return void(c.x[0] = kStatusError);
+    auto e = find_extractor(c.x[0]);
+    if (!e) return void(c.x[0] = kStatusError);
+    std::lock_guard lk(e->mtx);
+    if (!e->file) return void(c.x[0] = kStatusError);
     const int k = e->current();
     if (k < 0) return void(c.x[0] = kStatusEndOfStream);
     if (c.x[1]) st<int64_t>(c.x[1], e->file->tracks[k].samples[e->cursor[k]].time_us);
@@ -1196,9 +1256,10 @@ void ExtractorGetSampleTime(CPU& c) {
 }
 
 void ExtractorGetSampleMetaData(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
-    const int k = e && e->file ? e->current() : -1;
+    auto e = find_extractor(c.x[0]);
+    if (!e) return void(c.x[0] = kStatusEndOfStream);
+    std::lock_guard lk(e->mtx);
+    const int k = e->file ? e->current() : -1;
     if (k < 0) return void(c.x[0] = kStatusEndOfStream);
     md_set(c.x[1], "is-sync-frame", e->file->tracks[k].samples[e->cursor[k]].sync ? 1 : 0);
     c.x[0] = 0;
@@ -1206,11 +1267,13 @@ void ExtractorGetSampleMetaData(CPU& c) {
 
 // Status GetBufferedRange(int64_t* start, int64_t* end): the whole file is local.
 void ExtractorGetBufferedRange(CPU& c) {
-    std::lock_guard lk(g_lock);
-    Extractor* e = extractor(c.x[0]);
+    auto e = find_extractor(c.x[0]);
     int64_t end = 0;
-    if (e && e->file)
-        for (const auto& t : e->file->tracks) end = std::max(end, t.duration_us);
+    if (e) {
+        std::lock_guard lk(e->mtx);
+        if (e->file)
+            for (const auto& t : e->file->tracks) end = std::max(end, t.duration_us);
+    }
     if (c.x[1]) st<int64_t>(c.x[1], 0);
     if (c.x[2]) st<int64_t>(c.x[2], end);
     c.x[0] = 0;

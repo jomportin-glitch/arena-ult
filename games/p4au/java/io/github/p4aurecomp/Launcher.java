@@ -425,16 +425,58 @@ public class Launcher extends Activity {
                 new String[] {"1", "0"}, new String[] {"Automático", "Nunca"}, new String[] {"Auto", "Never"}, 0));
         options.add(new Option("NX_SHOW_FPS", "Contador de FPS", "FPS counter", new String[] {"0", "1"},
                 new String[] {"Desactivado", "Activado"}, new String[] {"Off", "On"}, 0));
+        options.add(new Option("NX_REWIND_BUFFER", "Búfer de rebobinado visual", "Visual rewind buffer",
+                new String[] {"0", "90", "180", "300", "600"},
+                new String[] {"Desactivado", "90 cuadros", "180 cuadros", "300 cuadros", "600 cuadros"},
+                new String[] {"Off", "90 frames", "180 frames", "300 frames", "600 frames"}, 3));
+        options.add(new Option("NX_REWIND_QUALITY", "Calidad de repetición instantánea", "Instant Replay quality",
+                new String[] {"0", "1", "2", "3"},
+                new String[] {"360p (Mín RAM)", "540p (Recomendado)", "720p (HD)", "Full HD (Q93)"},
+                new String[] {"360p (Low RAM)", "540p (Recommended)", "720p (HD)", "Full HD (Q93)"}, 1));
+        options.add(new Option("NX_REPLAY_RATE", "Frecuencia de captura de repetición", "Instant Replay capture rate",
+                new String[] {"30", "60"},
+                new String[] {"Inteligente 30fps (Bajo CPU)", "Todos los cuadros (60fps)"},
+                new String[] {"Smart 30fps (Low CPU)", "Every frame (60fps)"}, 0));
+        options.add(new Option("NX_REPLAY_TELEMETRY", "Telemetría de reporte de bugs", "Bug report render telemetry",
+                new String[] {"1", "0"},
+                new String[] {"Activada", "Desactivada"},
+                new String[] {"On", "Off"}, 0));
         options.add(new Option("NX_TOUCH_SHOW", "Controles táctiles", "On-screen controls", new String[] {"1", "0"},
                 new String[] {"Activados", "Desactivados"}, new String[] {"On", "Off"}, 0));
         options.add(new Option("NX_TOUCH_HIDE", "Ocultar controles", "Hide controls", new String[] {"0", "1"},
                 new String[] {"No (visibles)", "Sí (invisibles)"}, new String[] {"No (visible)", "Yes (invisible)"}, 0));
+        options.add(new Option("NX_TOUCH_LABELS", "Etiquetas de botones", "Button labels",
+                new String[] {"0", "1"},
+                new String[] {"P4AU (A B C D)", "Switch (Y X B A)"},
+                new String[] {"P4AU (A B C D)", "Switch (Y X B A)"}, 0));
+        options.add(new Option("NX_TOUCH_STICK_MODE", "Modo del stick táctil", "Touch stick mode",
+                new String[] {"1", "0", "2"},
+                new String[] {"Flotante 8-dir (Lucha)", "Fijo 8-dir (Arcade)", "Analógico clásico"},
+                new String[] {"Floating 8-Way (Fighting)", "Fixed 8-Way (Arcade)", "Classic Analog"}, 0));
+        options.add(new Option("NX_TOUCH_DIAG", "Sensibilidad diagonal (236/214)", "Diagonal sensitivity (236/214)",
+                new String[] {"1", "0", "2"},
+                new String[] {"Fácil (54°)", "Equilibrada (45°)", "Estricta (36°)"},
+                new String[] {"Easy Diagonals (54°)", "Balanced (45°)", "Strict Cardinals (36°)"}, 0));
         options.add(new Option("NX_TOUCH_SIZE", "Tamaño de los botones", "Button size",
-                new String[] {"80", "100", "125"}, new String[] {"Pequeño", "Normal", "Grande"},
-                new String[] {"Small", "Normal", "Large"}, 1));
+                new String[] {"80", "100", "115", "130"},
+                new String[] {"Pequeño (80%)", "Normal (100%)", "Grande (115%)", "Muy grande (130%)"},
+                new String[] {"Small (80%)", "Normal (100%)", "Large (115%)", "XL (130%)"}, 1));
         options.add(new Option("NX_TOUCH_OPACITY", "Opacidad de los botones", "Button opacity",
-                new String[] {"50", "85", "100"}, new String[] {"Baja", "Normal", "Alta"},
-                new String[] {"Low", "Normal", "High"}, 1));
+                new String[] {"30", "50", "75", "85", "100"},
+                new String[] {"Muy baja (30%)", "Baja (50%)", "Media (75%)", "Normal (85%)", "Alta (100%)"},
+                new String[] {"Very low (30%)", "Low (50%)", "Medium (75%)", "Normal (85%)", "High (100%)"}, 3));
+        options.add(new Option("NX_SLOWMO_MODE", "Botón de cámara lenta", "Slow-motion button",
+                new String[] {"0", "1", "2", "3"},
+                new String[] {"Desactivado", "Alternar (tocar)", "Mantener pulsado", "Ciclar (100→75→50→25→10%)"},
+                new String[] {"Off", "Toggle (tap on/off)", "Hold (while pressed)", "Cycle (100→75→50→25→10%)"}, 0));
+        options.add(new Option("NX_SLOWMO_SPEED", "Velocidad de cámara lenta", "Slow-motion speed",
+                new String[] {"75", "50", "35", "25", "15", "10"},
+                new String[] {"75% (45 fps)", "50% (30 fps)", "35% (21 fps)", "25% (15 fps)", "15% (9 fps)", "10% (6 fps)"},
+                new String[] {"75% (45 fps)", "50% (30 fps)", "35% (21 fps)", "25% (15 fps)", "15% (9 fps)", "10% (6 fps)"}, 1));
+        options.add(new Option("NX_FRAME_CTRL", "Botones de cuadros (F- / F+)", "On-screen frame buttons (F- / F+)",
+                new String[] {"0", "1"},
+                new String[] {"Desactivados", "Activados"},
+                new String[] {"Off", "On"}, 0));
         options.add(new Option("NX_GAMEPAD_LAYOUT", "Botones del mando físico", "Physical gamepad buttons",
                 new String[] {"0", "1"},
                 new String[] {"Nintendo (A dcha, B abajo)", "Xbox / PC (A abajo, B dcha)"},
@@ -474,7 +516,7 @@ public class Launcher extends Activity {
             return;
         }
         save();
-        startActivity(new Intent(Launcher.this, android.app.NativeActivity.class));
+        startActivity(new Intent(Launcher.this, GameActivity.class));
     }
 
     void addRow(LinearLayout root, String label, String button, View.OnClickListener click) {
@@ -568,14 +610,14 @@ public class Launcher extends Activity {
         edit.setGravity(Gravity.CENTER_VERTICAL);
         edit.setPadding(0, dp(4), 0, dp(4));
         TextView editName = new TextView(this);
-        editName.setText(t("Posición de los controles", "Controls position"));
+        editName.setText(t("Controles y macros táctiles", "Touch controls & macros"));
         editName.setTextColor(Color.WHITE);
         editName.setTextSize(17);
         edit.addView(editName, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         Button editButton = new Button(this);
         editButton.setAllCaps(false);
         editButton.setMinWidth(dp(180));
-        editButton.setText(t("Mover", "Move"));
+        editButton.setText(t("Editar", "Edit"));
         edit.addView(editButton);
         editButton.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -589,6 +631,19 @@ public class Launcher extends Activity {
             }
         });
         root.addView(edit);
+
+        addRow(root, t("Atajos de mando físico", "Gamepad hotkeys & macros"), t("Configurar", "Configure"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!hasAccess()) {
+                            askAccess();
+                            return;
+                        }
+                        save();
+                        GamepadBindingsDialog.show(Launcher.this, null);
+                    }
+                });
 
         // Custom GPU driver (e.g. Mesa Turnip for Adreno)
         LinearLayout drvRow = new LinearLayout(this);

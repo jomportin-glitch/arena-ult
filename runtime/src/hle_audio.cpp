@@ -18,6 +18,7 @@
 #include "diagnostics.h"
 #include "kernel.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 namespace nx {
 
@@ -27,10 +28,16 @@ constexpr uint64_t kBytesPerSecond = 48000 * 2 * 2;
 constexpr uint32_t kMaxInFlight = 4;  // buffers queued in the device (4 x ~21 ms)
 
 // Our AudioOutBuffer layout (only our HLE reads it): {void* data; u64 capacity; u64 size}.
+struct QueuedAudioOut {
+    uint64_t buf = 0;
+    std::vector<int16_t> pcm;
+};
+
 struct Out {
     std::mutex lock;
     std::condition_variable cv;
-    std::deque<uint64_t> queued, released;
+    std::deque<QueuedAudioOut> queued;
+    std::deque<uint64_t> released;
     uint64_t front_used = 0;  // bytes of queued.front() already mixed (into_render)
     std::shared_ptr<EventState> event = std::make_shared<EventState>();
     bool started = false;
@@ -45,12 +52,10 @@ struct Out {
 Out g_out;
 
 // Peak and silence of one appended s16 buffer, logged every 1000 buffers (P5R's CRI mixer had no sound at first).
-void out_stats(uint64_t buf) {
-    const int16_t* pcm = reinterpret_cast<const int16_t*>(ld<uint64_t>(buf));
-    uint64_t n = ld<uint64_t>(buf + 16) / 2;
+void out_stats(const int16_t* pcm, uint64_t samples) {
     int peak = 0;
-    for (uint64_t k = 0; pcm && k < n; k++) peak = std::max(peak, std::abs(int(pcm[k])));
-    if (g_out.buffers == 0) log("audio: first AudioOut buffer, %llu bytes", (unsigned long long)(n * 2));
+    for (uint64_t k = 0; pcm && k < samples; k++) peak = std::max(peak, std::abs(int(pcm[k])));
+    if (g_out.buffers == 0) log("audio: first AudioOut buffer, %llu bytes", (unsigned long long)(samples * 2));
     g_out.peak = std::max(g_out.peak, peak);
     g_out.silent += peak == 0;
     if (++g_out.buffers % 1000 == 0) {
@@ -63,6 +68,23 @@ void release_locked(uint64_t buf) {  // g_out.lock held
     g_out.released.push_back(buf);
     g_out.event->signaled = true;
     notify_all();
+    g_out.cv.notify_all();
+}
+
+void reset_audio_out_locked(bool release_queued) {  // g_out.lock held
+    g_out.started = false;
+    g_out.front_used = 0;
+    if (release_queued) {
+        while (!g_out.queued.empty()) {
+            uint64_t buf = g_out.queued.front().buf;
+            g_out.queued.pop_front();
+            release_locked(buf);
+        }
+    } else {
+        g_out.queued.clear();
+        g_out.released.clear();
+        g_out.event->signaled = false;
+    }
     g_out.cv.notify_all();
 }
 
@@ -94,7 +116,7 @@ void player() {
     using clock = std::chrono::steady_clock;
     auto next = clock::now();
     for (;;) {
-        uint64_t buf = 0, size = 0;
+        QueuedAudioOut q;
         {
             std::unique_lock lk(g_out.lock);
             auto ready = [&] {
@@ -103,17 +125,16 @@ void player() {
             };
             g_out.cv.wait_for(lk, std::chrono::milliseconds(5), ready);
             if (!ready()) continue;
-            buf = g_out.queued.front();
+            q = std::move(g_out.queued.front());
             g_out.queued.pop_front();
-            size = ld<uint64_t>(buf + 16);
         }
-        if (device && plat::audio_submit(reinterpret_cast<const void*>(ld<uint64_t>(buf)), size,
-                                         reinterpret_cast<void*>(buf)))
+        const uint64_t size = uint64_t(q.pcm.size()) * sizeof(int16_t);
+        if (device && size > 0 && plat::audio_submit(q.pcm.data(), size, reinterpret_cast<void*>(q.buf)))
             continue;
         next = std::max(next, clock::now() - std::chrono::milliseconds(50));
         next += std::chrono::microseconds(size * 1000000 / kBytesPerSecond);
         std::this_thread::sleep_until(next);
-        release(reinterpret_cast<void*>(buf));
+        release(reinterpret_cast<void*>(q.buf));
     }
 }
 
@@ -124,6 +145,10 @@ void InitializeAudioOutParameter(CPU& c) {  // {u32 sample_rate; u16 channels; u
 }
 
 void OpenDefaultAudioOut(CPU& c) {  // (AudioOut*, os::SystemEvent*, const AudioOutParameter&)
+    {
+        std::lock_guard lk(g_out.lock);
+        reset_audio_out_locked(false);
+    }
     uint64_t out = c.x[0], sysev = c.x[1];
     // Give the guest a system event backed by our kernel event: nn::os::AttachSystemEvent(type, read, managed,
     // write, managed, clear mode = manual).
@@ -152,6 +177,10 @@ void OpenDefaultAudioOut(CPU& c) {  // (AudioOut*, os::SystemEvent*, const Audio
 // name: the same output. Before these were taken, P4AU's no-event open went to the sdk's own code and the audout:u
 // stub, our player thread never started, no buffer came back and the opening film froze after its first second.
 void OpenDefaultAudioOutNoEvent(CPU& c) {  // (AudioOut*, const AudioOutParameter&)
+    {
+        std::lock_guard lk(g_out.lock);
+        reset_audio_out_locked(false);
+    }
     st<uint64_t>(c.x[0], 0xA0D10);  // opaque
     static std::once_flag once;
     std::call_once(once, [] { std::thread(player).detach(); });
@@ -178,10 +207,15 @@ void StartAudioOut(CPU& c) {
 
 void StopAudioOut(CPU&) {
     std::lock_guard lk(g_out.lock);
-    g_out.started = false;
+    // Horizon OS StopAudioOut releases all queued buffers so the game can reclaim/free them cleanly (Story Mode
+    // cutscenes open/close AudioOut per film; stale queued buffers caused a use-after-free SIGSEGV in mix_audio_out).
+    reset_audio_out_locked(true);
 }
 
-void CloseAudioOut(CPU&) {}
+void CloseAudioOut(CPU&) {
+    std::lock_guard lk(g_out.lock);
+    reset_audio_out_locked(false);
+}
 
 void SetAudioOutBufferInfo(CPU& c) {  // (AudioOutBuffer*, void* data, size_t capacity, size_t size)
     st<uint64_t>(c.x[0], c.x[1]);
@@ -192,9 +226,18 @@ void SetAudioOutBufferInfo(CPU& c) {  // (AudioOutBuffer*, void* data, size_t ca
 void GetAudioOutBufferDataPointer(CPU& c) { c.x[0] = ld<uint64_t>(c.x[0]); }
 
 void AppendAudioOutBuffer(CPU& c) {  // (AudioOut*, AudioOutBuffer*)
+    const uint64_t buf = c.x[1];
+    const uint64_t data = buf ? ld<uint64_t>(buf) : 0;
+    const uint64_t size = buf ? (ld<uint64_t>(buf + 16) & ~3ull) : 0;
+    QueuedAudioOut q;
+    q.buf = buf;
+    if (data && size > 0 && size <= (4ull << 20)) {
+        const auto* src = reinterpret_cast<const int16_t*>(data);
+        q.pcm.assign(src, src + size / sizeof(int16_t));
+    }
     std::lock_guard lk(g_out.lock);
-    out_stats(c.x[1]);
-    g_out.queued.push_back(c.x[1]);
+    out_stats(q.pcm.empty() ? nullptr : q.pcm.data(), q.pcm.size());
+    g_out.queued.push_back(std::move(q));
     g_out.cv.notify_all();
     c.x[0] = 1;  // bool: appended
 }
@@ -432,8 +475,9 @@ void AudioRenderSystemUpdate(CPU& c) {
         if (g_renders == g_renders_at_update && waited++ < 5) log("audio: update waits for a render");
         // 1 s, not 50 ms: at boot, with every thread loading, a render took longer and the second update went through
         // (the limiter crash again, once in ~25 Windows runs). The render thread runs every 5 ms: 1 s only bounds a stall.
-        if (!g_pace_cv.wait_for(pk, std::chrono::seconds(1), [] { return g_renders != g_renders_at_update; }))
-            log("audio: no render for 1 s since the last update: updating anyway");
+        if (!g_pace_cv.wait_for(pk, std::chrono::seconds(1), [] { return g_renders != g_renders_at_update; })) {
+            if (!plat::frame_paused()) log("audio: no render for 1 s since the last update: updating anyway");
+        }
     }
     std::lock_guard lk(g_render_system);
     call(c, real);
@@ -472,19 +516,19 @@ bool mix_audio_out(int32_t* mix) {
     if (!g_out.started) return false;
     int s = 0;
     while (s < kFrame && !g_out.queued.empty()) {
-        uint64_t buf = g_out.queued.front();
-        const auto* pcm = reinterpret_cast<const int16_t*>(ld<uint64_t>(buf));
-        uint64_t size = ld<uint64_t>(buf + 16) & ~3ull;
-        uint64_t frames = (size - std::min(size, g_out.front_used)) / 4;
-        uint64_t take = std::min<uint64_t>(frames, uint64_t(kFrame - s));
-        const int16_t* p = pcm ? pcm + g_out.front_used / 2 : nullptr;
+        const QueuedAudioOut& front = g_out.queued.front();
+        const uint64_t size = uint64_t(front.pcm.size()) * sizeof(int16_t);
+        const uint64_t frames = (size - std::min(size, g_out.front_used)) / 4;
+        const uint64_t take = std::min<uint64_t>(frames, uint64_t(kFrame - s));
+        const int16_t* p = front.pcm.empty() ? nullptr : front.pcm.data() + g_out.front_used / 2;
         for (uint64_t k = 0; p && k < take; k++, s++) mix[2 * s] += p[2 * k], mix[2 * s + 1] += p[2 * k + 1];
         if (!p) s += int(take);
         g_out.front_used += take * 4;
         if (g_out.front_used >= size) {
+            uint64_t done_buf = front.buf;
             g_out.queued.pop_front();
             g_out.front_used = 0;
-            release_locked(buf);
+            release_locked(done_buf);
         }
     }
     return s > 0;
@@ -540,9 +584,18 @@ void audio_render_thread(CPU& c) {
     log("audio: render thread running");
     uint64_t next = plat::monotonic_ns();
     for (;;) {
-        next += 5'000'000;
-        int64_t wait = int64_t(next - plat::monotonic_ns());
-        if (wait > 0) plat::sleep_ns(wait);
+        if (plat::frame_paused()) {
+            if (plat::consume_audio_render_step() == 0) {
+                plat::sleep_ns(6'000'000);
+                next = plat::monotonic_ns();
+                continue;
+            }
+            next = plat::monotonic_ns();
+        } else {
+            next += 5'000'000;
+            int64_t wait = int64_t(next - plat::monotonic_ns());
+            if (wait > 0) plat::sleep_ns(wait);
+        }
         std::vector<uint64_t> list;
         {
             std::lock_guard lk(g_renderers_lock);

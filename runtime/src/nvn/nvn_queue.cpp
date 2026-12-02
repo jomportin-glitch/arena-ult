@@ -28,6 +28,10 @@
 #include "nvn.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
+#include "touch_layout.h"
+#if NX_NCE
+#include "nce/nce.h"
+#endif
 
 namespace nx {
 extern std::atomic<uint64_t> g_movie_gots;      // hle_movie.cpp
@@ -35,6 +39,7 @@ extern std::atomic<int64_t> g_movie_last_pts;
 void svc_profile_mark(int role);
 void svc_profile_report(uint64_t frames, int role);
 uint64_t display_period_ns();
+uint64_t effective_display_period_ns();
 extern std::atomic<uint64_t> g_tick_calls, g_yield_calls, g_sleep_calls;
 }
 namespace nx::nvn {
@@ -611,7 +616,7 @@ uint64_t pace_present(int interval) {
     at2 += interval >= 2;
     if (++presents % 600 == 0)
         log("nvn: %llu of the last 600 presents at interval >= 2", (unsigned long long)at2), at2 = 0, log_wait_sites();
-    uint64_t period = uint64_t(interval) * display_period_ns();
+    uint64_t period = uint64_t(interval) * effective_display_period_ns();
     next = (next > now || now - next < period ? next : now) + period;
     return late;
 }
@@ -633,20 +638,55 @@ void QueuePresentTexture(CPU& c) {
         // At most two presents queued: the game runs at most two frames ahead of the replay.
         static uint64_t queued[2] = {};
         static int next_slot = 0;
+        static uint64_t last_texture = 0;
+        static std::array<int32_t, 4> last_crop{0, 0, 0, 0};
         const bool skipped = g_skip_next.load(std::memory_order_relaxed);
         worker_wait(queued[next_slot]);
         if (int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size()) {
             uint64_t texture = w->textures[size_t(c.x[2])];
             std::array<int32_t, 4> crop{w->crop[0], w->crop[1], w->crop[2], w->crop[3]};
+            last_texture = texture;
+            last_crop = crop;
             if (skipped)
                 g_frames_skipped++;
             else
-                queued[next_slot] = worker_run([texture, crop] { gpu_present(texture, crop.data()); });
+                queued[next_slot] = worker_run([texture, crop] { gpu_present(texture, crop.data(), false); });
             next_slot ^= 1;
         }
+        if (plat::frame_paused()) {
+            worker_wait(queued[0]);
+            worker_wait(queued[1]);
+            if (plat::consume_frame_step() == 0) {
+                while (plat::frame_paused()) {
+#if NX_NCE
+                    nce::sync_tick_offset();
+#endif
+                    const uint64_t now_p = plat::monotonic_ns();
+                    const bool replay_anim = plat::tick_instant_replay(now_p);
+                    if (plat::consume_frame_step() > 0) break;
+                    if (!plat::instant_replay_active()) {
+                        if (plat::poll_frame_hold_resume(now_p)) break;
+                    }
+                    if ((plat::consume_paused_redraw() || replay_anim) && last_texture) {
+                        const uint64_t tex = last_texture;
+                        const auto crop = last_crop;
+                        worker_wait(worker_run([tex, crop] { gpu_present(tex, crop.data(), true); }));
+                    }
+                    if (replay_anim) {
+                        const uint64_t elapsed = plat::monotonic_ns() - now_p;
+                        if (elapsed < 16'000'000ull) plat::sleep_ns(int64_t(16'000'000ull - elapsed));
+                    } else {
+                        plat::sleep_ns(8'000'000);
+                    }
+                }
+#if NX_NCE
+                nce::sync_tick_offset();
+#endif
+            }
+        }
         const uint64_t late = pace_present(w->interval);
-        const int mode = frameskip_mode();
-        g_skip_next = mode == 2 ? !skipped : mode == 1 && !skipped && late > display_period_ns() / 8;
+        const int mode = plat::frameskip_live_mode();
+        g_skip_next = !plat::frame_paused() && (mode == 2 ? !skipped : mode == 1 && !skipped && late > effective_display_period_ns() / 8);
     }
     work_from = plat::monotonic_ns();
     uint64_t n = ++g_presents;

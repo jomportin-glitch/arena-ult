@@ -53,9 +53,9 @@
             android:theme="@style/Fullscreen"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
-        <!-- The game. Exported: test runs start it directly (games/p4au/tools/run_android.ps1). -->
+        <!-- The game (GameActivity wraps NativeActivity with Instant Replay Studio, Bug Report Mode & sidebar). -->
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".GameActivity"
             android:exported="true"
             android:screenOrientation="sensorLandscape"
             android:resizeableActivity="false"
